@@ -74,9 +74,8 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	}
 
 	ports := lb.createLoadBalancerServicePorts(service)
-	// LoadBalancer already exist, update the ports if changed
 	if lbService != nil {
-		return &lbService.Status.LoadBalancer, lb.updateLoadBalancerServicePorts(ctx, lbService, ports)
+		return &lbService.Status.LoadBalancer, lb.updateLoadBalancerService(ctx, lbService, ports, service.Spec.ExternalTrafficPolicy)
 	}
 
 	vmiLabels := map[string]string{
@@ -124,7 +123,7 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	return &lbService.Status.LoadBalancer, nil
 }
 
-// UpdateLoadBalancer updates the ports in the LoadBalancer Service, if needed
+// UpdateLoadBalancer reconciles ports and external traffic policy on the mirror Service.
 // Implementations must treat the *v1.Service and *v1.Node
 // parameters as read-only and not modify them.
 // Parameter 'clusterName' is the name of the cluster as presented to kube-controller-manager
@@ -141,17 +140,27 @@ func (lb *loadbalancer) UpdateLoadBalancer(ctx context.Context, clusterName stri
 	}
 
 	ports := lb.createLoadBalancerServicePorts(service)
-	// LoadBalancer already exist, update the ports if changed
-	return lb.updateLoadBalancerServicePorts(ctx, &lbService, ports)
+	return lb.updateLoadBalancerService(ctx, &lbService, ports, service.Spec.ExternalTrafficPolicy)
 }
 
-func (lb *loadbalancer) updateLoadBalancerServicePorts(ctx context.Context, lbService *corev1.Service, ports []corev1.ServicePort) error {
-	if !equality.Semantic.DeepEqual(ports, lbService.Spec.Ports) {
+func (lb *loadbalancer) updateLoadBalancerService(ctx context.Context, lbService *corev1.Service, ports []corev1.ServicePort, policy corev1.ServiceExternalTrafficPolicy) error {
+	portsChanged := !equality.Semantic.DeepEqual(ports, lbService.Spec.Ports)
+	policyChanged := policy != lbService.Spec.ExternalTrafficPolicy
+	if !portsChanged && !policyChanged {
+		return nil
+	}
+	if portsChanged {
 		lbService.Spec.Ports = ports
-		if err := lb.client.Update(ctx, lbService); err != nil {
-			klog.Errorf("Failed to update LoadBalancer service: %v", err)
-			return err
+	}
+	if policyChanged {
+		lbService.Spec.ExternalTrafficPolicy = policy
+		if policy == corev1.ServiceExternalTrafficPolicyCluster {
+			lbService.Spec.HealthCheckNodePort = 0
 		}
+	}
+	if err := lb.client.Update(ctx, lbService); err != nil {
+		klog.Errorf("Failed to update LoadBalancer service: %v", err)
+		return err
 	}
 	return nil
 }

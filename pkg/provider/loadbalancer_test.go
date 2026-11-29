@@ -1142,6 +1142,44 @@ var _ = Describe("LoadBalancer", func() {
 		})
 	})
 
+	DescribeTable("reconciles an external traffic policy change without a port change",
+		func(oldPolicy, newPolicy corev1.ServiceExternalTrafficPolicy, oldHealthCheckPort int32, ensure bool) {
+			ctrl, ctx := gomock.WithContext(context.Background(), GinkgoT())
+			c := mockclient.NewMockClient(ctrl)
+			lb := &loadbalancer{namespace: lbServiceNamespace, client: c}
+			tenant := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "tenant", Namespace: "default", UID: types.UID("tenant")},
+				Spec: corev1.ServiceSpec{
+					ExternalTrafficPolicy: newPolicy,
+					Ports:                 []corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, NodePort: 30001}},
+				},
+			}
+			mirror := generateInfraService(tenant, lb.createLoadBalancerServicePorts(tenant))
+			mirror.Name = lb.GetLoadBalancerName(ctx, clusterName, tenant)
+			mirror.Namespace = lbServiceNamespace
+			mirror.Spec.ExternalTrafficPolicy = oldPolicy
+			mirror.Spec.HealthCheckNodePort = oldHealthCheckPort
+			expected := mirror.DeepCopy()
+			expected.Spec.ExternalTrafficPolicy = newPolicy
+			expected.Spec.HealthCheckNodePort = 0
+
+			c.EXPECT().Get(ctx, client.ObjectKeyFromObject(mirror), gomock.AssignableToTypeOf(mirror)).
+				Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+					mirror.DeepCopyInto(obj.(*corev1.Service))
+				})
+			c.EXPECT().Update(ctx, expected).Return(nil)
+
+			if ensure {
+				_, err := lb.EnsureLoadBalancer(ctx, clusterName, tenant, nil)
+				Expect(err).NotTo(HaveOccurred())
+			} else {
+				Expect(lb.UpdateLoadBalancer(ctx, clusterName, tenant, nil)).To(Succeed())
+			}
+		},
+		Entry("Cluster to Local through EnsureLoadBalancer", corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal, int32(0), true),
+		Entry("Local to Cluster through UpdateLoadBalancer", corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyCluster, int32(30904), false),
+	)
+
 	Context("With ensuring loadbalancer is deleted", Ordered, func() {
 
 		var (
